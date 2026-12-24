@@ -1,13 +1,25 @@
 # Fork of PowerShell/PowerShell .github/workflows/windows-ci.yml (MIT).
 # Keep the upstream CI action and its build artifact intact for Pester.
-name: Windows-CI
+name: PowerShell x64 - Build and Benchmark
 run-name: "Windows x64 - ${{ inputs.build_branch == 'Other branch' && inputs.custom_branch || inputs.build_branch != 'Use workflow ref' && inputs.build_branch || github.ref_name }} - ${{ github.run_number }}"
 
 on:
   workflow_dispatch:
     inputs:
+      compare_r2r:
+        description: Optimize and benchmark (composite R2R, .NET 11)
+        type: boolean
+        default: true
+      full_ci:
+        description: Full CI (xUnit and CodeQL on workflow ref only)
+        type: boolean
+        default: true
+      symbols:
+        description: Include debug symbols (PDB)
+        type: boolean
+        default: false
       build_branch:
-        description: Source branch in this fork
+        description: Branch to build
         type: choice
         default: 'Use workflow ref'
         options:
@@ -16,35 +28,9 @@ on:
           - release/v7.7.2
           - 'Other branch'
       custom_branch:
-        description: 'Other branch only (enter a branch name without refs/heads/)'
+        description: 'Custom name for Other branch'
         type: string
         required: false
-      compare_r2r:
-        description: Build and benchmark composite ReadyToRun too (net11.0 Windows x64 only)
-        type: boolean
-        default: true
-      full_ci:
-        description: Run Pester plus same-ref xUnit and CodeQL
-        type: boolean
-        default: true
-      symbols:
-        description: Keep PDB files in the portable ZIP
-        type: boolean
-        default: false
-  push:
-    branches: [master, 'release/**', github-mirror, 'servicing-*']
-    paths-ignore:
-      - .vsts-ci/misc-analysis.yml
-      - .github/ISSUE_TEMPLATE/**
-      - .dependabot/config.yml
-      - test/perf/**
-      - .pipelines/**
-  pull_request:
-    branches: [master, 'release/**', github-mirror, 'servicing-*', '*-feature']
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'auto' }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.full_ci }}-${{ inputs.symbols }}-${{ inputs.compare_r2r }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
@@ -62,28 +48,17 @@ env:
 
 jobs:
   changes:
-    name: Change Detection
+    name: Select test scope
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
       contents: read
     outputs:
       same_ref: ${{ github.event_name != 'workflow_dispatch' || !inputs.build_branch || inputs.build_branch == 'Use workflow ref' || (inputs.build_branch != 'Other branch' && format('refs/heads/{0}', inputs.build_branch) == github.ref) }}
-      tests: ${{ (github.event_name == 'workflow_dispatch' && inputs.full_ci) || steps.filter.outputs.source == 'true' || steps.filter.outputs.buildModuleChanged == 'true' }}
-      packagingChanged: ${{ steps.filter.outputs.packagingChanged }}
+      tests: ${{ inputs.full_ci }}
     steps:
-      - name: Manual build
-        if: github.event_name == 'workflow_dispatch'
-        run: echo "Building requested revision without path filtering"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: github.event_name != 'workflow_dispatch'
-      - id: filter
-        if: github.event_name != 'workflow_dispatch'
-        uses: ./.github/actions/infrastructure/path-filters
-        with:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - run: echo "Manual build with optional CI tests"
 
-  # Run independently of path filters, including on workflow-only pushes.
   ci_build:
     name: Build PowerShell
     runs-on: windows-latest
@@ -528,12 +503,6 @@ jobs:
     with:
       runner_os: windows-latest
 
-  windows_packaging:
-    name: Windows Packaging
-    needs: changes
-    if: needs.changes.outputs.packagingChanged == 'true'
-    uses: ./.github/workflows/windows-packaging-reusable.yml
-
   ready_to_merge:
     name: windows ready to merge
     needs:
@@ -545,7 +514,6 @@ jobs:
       - windows_test_unelevated_ci
       - windows_test_unelevated_others
       - analyze
-      - windows_packaging
     if: always() && (github.event_name != 'workflow_dispatch' || (inputs.full_ci && needs.changes.outputs.same_ref == 'true'))
     uses: PowerShell/compliance/.github/workflows/ready-to-merge.yml@e051ddbdb7865c0a505ce3bf3b2b7abdb50f79d3
     with:
