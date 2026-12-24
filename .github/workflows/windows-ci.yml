@@ -6,6 +6,10 @@ run-name: "Windows x64 - ${{ github.ref_name }} - ${{ github.run_number }}"
 on:
   workflow_dispatch:
     inputs:
+      compare_r2r:
+        description: Build and benchmark composite ReadyToRun too (net11.0 Windows x64 only)
+        type: boolean
+        default: true
       full_ci:
         description: Run Pester, xUnit and CodeQL in addition to portable package checks
         type: boolean
@@ -26,7 +30,7 @@ on:
     branches: [master, 'release/**', github-mirror, 'servicing-*', '*-feature']
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.full_ci }}-${{ inputs.symbols }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.full_ci }}-${{ inputs.symbols }}-${{ inputs.compare_r2r }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
@@ -69,7 +73,7 @@ jobs:
   ci_build:
     name: Build PowerShell
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 135
     defaults:
       run:
         shell: pwsh
@@ -164,6 +168,7 @@ jobs:
           if ([BuildTest]::Value -ne 42) { throw 'Add-Type check failed' }
           "PowerShell $($PSVersionTable.PSVersion) x64 passed"
           '@
+          $test | Set-Content "$env:RUNNER_TEMP/smoke.txt" -Encoding utf8
           $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($test))
           & "$root/pwsh.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
           if ($LASTEXITCODE -ne 0) { throw "Packaged pwsh exited with $LASTEXITCODE" }
@@ -203,6 +208,166 @@ jobs:
           "### Windows x64 Release" >> $env:GITHUB_STEP_SUMMARY
           "[Download $env:PACKAGE_NAME]($env:ARTIFACT_URL) (ZIP and SHA-256)" >> $env:GITHUB_STEP_SUMMARY
           Write-Host "Portable artifact $env:ARTIFACT_ID uploaded to $env:ARTIFACT_URL"
+
+      # Run after the normal package is safe. Do not overwrite the CI test artifact.
+      - name: Publish composite ReadyToRun with the .NET 11 x64 target
+        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        env:
+          PublishReadyToRunComposite: 'true'
+          PublishReadyToRunUseCrossgen2: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baseline = Join-Path $env:RUNNER_TEMP 'verify'
+          $cfg = Get-Content "$baseline/pwsh.runtimeconfig.json" -Raw | ConvertFrom-Json
+          if ($cfg.runtimeOptions.tfm -ne 'net11.0') {
+            throw 'Comparison targets net11.0. For other branches, clear compare_r2r. Standard ZIP already uploaded.'
+          }
+          if (Get-ChildItem $baseline -Filter '*.r2r.dll') { throw 'Standard package already contains a composite image.' }
+          $probe = '[Runtime.Intrinsics.X86.Avx2]::IsSupported -and [Runtime.Intrinsics.X86.Bmi1]::IsSupported -and [Runtime.Intrinsics.X86.Bmi2]::IsSupported -and [Runtime.Intrinsics.X86.Fma]::IsSupported -and [Runtime.Intrinsics.X86.Lzcnt]::IsSupported'
+          $supported = & "$baseline/pwsh.exe" -NoProfile -NonInteractive -Command $probe
+          if ($LASTEXITCODE -ne 0 -or "$supported" -ne 'True') { throw 'Runner lacks required AVX2-related CPU features.' }
+          # Preserve the CI version, original RID, module restoration and public package source.
+          $ci = Import-Module ./tools/ci.psm1 -PassThru -Force
+          $tag = & $ci { Get-ReleaseTag }
+          Import-Module ./build.psm1
+          $opts = Get-Content "$env:RUNNER_WORKSPACE/build/psoptions.json" -Raw | ConvertFrom-Json
+          $publish = Join-Path $env:RUNNER_TEMP 'composite-publish'
+          $buildArgs = @{
+            Configuration = 'Release'
+            Runtime = $opts.Runtime
+            Output = $publish
+            ReleaseTag = $tag
+            PSModuleRestore = $true
+            UseNuGetOrg = $true
+            CI = $true
+          }
+          Start-PSBuild @buildArgs
+          $images = @(Get-ChildItem $publish -File -Filter '*.r2r.dll' | Where-Object Length -gt 0)
+          if (!$images.Count) { throw 'No composite image produced. Refusing to label a standard build as composite.' }
+          $images | Format-Table Name,Length
+          if ($env:INCLUDE_SYMBOLS -ne 'true') {
+            Get-ChildItem $publish -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+          }
+          Copy-Item -Path LICENSE.txt,ThirdPartyNotices.txt -Destination $publish -Force
+          $folder = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/composite-dist"
+          $name = "PowerShell-win-x64-v3-composite-$($env:GITHUB_SHA.Substring(0,12))"
+          $zip = Join-Path $folder "$name.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($publish, $zip, 'Fastest', $false)
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content "$zip.sha256" -Encoding ascii
+          "COMPOSITE_NAME=$name" >> $env:GITHUB_ENV
+
+      - name: Smoke-test extracted composite ZIP
+        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'verify-composite'
+          $zip = "$env:RUNNER_TEMP/composite-dist/$env:COMPOSITE_NAME.zip"
+          $expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0]
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Composite checksum mismatch' }
+          [IO.Compression.ZipFile]::ExtractToDirectory($zip, $root)
+          if (!(Get-ChildItem $root -Filter '*.r2r.dll' -File)) { throw 'Missing composite image in ZIP' }
+          $env:PSModulePath = "$root/Modules"
+          $env:EXPECTED_HOME = $root
+          $test = Get-Content "$env:RUNNER_TEMP/smoke.txt" -Raw
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($test))
+          & "$root/pwsh.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
+          if ($LASTEXITCODE -ne 0) { throw "Composite pwsh exited with $LASTEXITCODE" }
+
+      - name: Upload composite ZIP and checksum
+        id: composite
+        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.COMPOSITE_NAME }}
+          path: ${{ runner.temp }}/composite-dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Compare paired warm launches and script execution
+        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        timeout-minutes: 12
+        env:
+          DOWNLOAD_URL: ${{ steps.composite.outputs.artifact-url }}
+          DOWNLOAD_ID: ${{ steps.composite.outputs.artifact-id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$env:DOWNLOAD_ID -or !$env:DOWNLOAD_URL) { throw 'Composite upload unconfirmed' }
+          "[Download composite ZIP and checksum]($env:DOWNLOAD_URL)" >> $env:GITHUB_STEP_SUMMARY
+          $report = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/benchmark"
+          $roots = @{ Standard = "$env:RUNNER_TEMP/verify"; Composite = "$env:RUNNER_TEMP/verify-composite" }
+          $work = @'
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Work {
+            $values = 1..2500 | ForEach-Object { [pscustomobject]@{ Key = $_; Square = $_ * $_ } }
+            $top = $values | Where-Object { $_.Key % 2 -eq 0 } | Sort-Object Square -Descending | Select-Object -First 10
+            $back = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $top -Compress)
+            if ($back.Count -ne 10 -or $back[0].Square -ne 6250000 -or $back[9].Key -ne 2482) { throw 'Wrong result' }
+          }
+          Invoke-Work
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          for ($i=0; $i -lt 5; $i++) { Invoke-Work }
+          $timer.Stop()
+          [Console]::WriteLine($timer.Elapsed.TotalMilliseconds / 5)
+          '@
+          $work | Set-Content "$report/workload.ps1" -Encoding utf8
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($work))
+          $flags = @('-NoLogo','-NoProfile','-NonInteractive')
+          $versions = foreach ($variant in 'Standard','Composite') {
+            $env:PSModulePath = "$($roots[$variant])/Modules"
+            & "$($roots[$variant])/pwsh.exe" @flags -Command '$PSVersionTable.GitCommitId + "/" + [Environment]::Version.ToString()'
+            if ($LASTEXITCODE) { throw 'Version probe failed' }
+          }
+          if ($versions.Count -ne 2 -or $versions[0] -ne $versions[1]) { throw "Build versions differ: $versions" }
+          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+          $rows = foreach ($round in (-1)..12) {
+            $order = if ($round % 2) { 'Standard','Composite' } else { 'Composite','Standard' }
+            foreach ($variant in $order) {
+              $exe = Join-Path $roots[$variant] 'pwsh.exe'
+              $env:PSModulePath = Join-Path $roots[$variant] 'Modules'
+              $clock = [Diagnostics.Stopwatch]::StartNew()
+              & $exe @flags -Command 'exit 0'
+              $clock.Stop()
+              if ($LASTEXITCODE) { throw "Startup failed for $variant" }
+              $ms = & $exe @flags -EncodedCommand $encoded
+              if ($LASTEXITCODE -or [double]$ms -le 0) { throw "Script failed for $variant" }
+              if ($round -gt 0) {
+                [pscustomobject]@{ Round=$round; Variant=$variant; LaunchMs=$clock.Elapsed.TotalMilliseconds; ScriptMs=[double]$ms }
+              }
+            }
+          }
+          $rows | Export-Csv "$report/samples.csv" -NoTypeInformation
+          function Get-Median([double[]]$Values) {
+            $v = @($Values | Sort-Object)
+            if ($v.Count -ne 12) { throw 'Incomplete samples' }
+            ($v[5] + $v[6]) / 2
+          }
+          $summary = @(
+            '### Standard versus composite ReadyToRun'
+            "Commit $env:GITHUB_SHA • PowerShell/runtime $($versions[0]) • $cpu"
+            ''
+            '| Median time | Standard | Composite | Time saved |'
+            '|---|---:|---:|---:|'
+            foreach ($metric in 'LaunchMs','ScriptMs') {
+              $a = Get-Median ($rows | Where-Object Variant -eq Standard | ForEach-Object { $_.$metric })
+              $b = Get-Median ($rows | Where-Object Variant -eq Composite | ForEach-Object { $_.$metric })
+              '| {0} | {1:N2} ms | {2:N2} ms | {3:N2}% |' -f $metric,$a,$b,(100*($a-$b)/$a)
+            }
+            ''
+            'Two warm-up pairs and 12 measured pairs on one runner, alternating order. Negative savings mean slower.'
+            'Launch includes process creation and exit with warm file caches. Script timing excludes launch and averages five passes after one warm-up. Both use the .NET 11 Windows x64 target with AVX2.'
+          )
+          $summary | Set-Content "$report/results.md" -Encoding utf8
+          $summary >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload benchmark results and workload
+        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: PowerShell-x64-benchmarks-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark/*
+          if-no-files-found: error
 
   windows_test_unelevated_ci:
     name: Windows Unelevated CI
