@@ -1,17 +1,30 @@
 # Fork of PowerShell/PowerShell .github/workflows/windows-ci.yml (MIT).
 # Keep the upstream CI action and its build artifact intact for Pester.
 name: Windows-CI
-run-name: "Windows x64 - ${{ github.ref_name }} - ${{ github.run_number }}"
+run-name: "Windows x64 - ${{ inputs.build_branch == 'Other branch' && inputs.custom_branch || inputs.build_branch != 'Use workflow ref' && inputs.build_branch || github.ref_name }} - ${{ github.run_number }}"
 
 on:
   workflow_dispatch:
     inputs:
+      build_branch:
+        description: Source branch in this fork
+        type: choice
+        default: 'Use workflow ref'
+        options:
+          - 'Use workflow ref'
+          - master
+          - release/v7.7.2
+          - 'Other branch'
+      custom_branch:
+        description: 'Other branch only (enter a branch name without refs/heads/)'
+        type: string
+        required: false
       compare_r2r:
         description: Build and benchmark composite ReadyToRun too (net11.0 Windows x64 only)
         type: boolean
         default: true
       full_ci:
-        description: Run Pester, xUnit and CodeQL in addition to portable package checks
+        description: Run Pester plus same-ref xUnit and CodeQL
         type: boolean
         default: true
       symbols:
@@ -30,7 +43,7 @@ on:
     branches: [master, 'release/**', github-mirror, 'servicing-*', '*-feature']
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.full_ci }}-${{ inputs.symbols }}-${{ inputs.compare_r2r }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'auto' }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.full_ci }}-${{ inputs.symbols }}-${{ inputs.compare_r2r }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
@@ -55,6 +68,7 @@ jobs:
       pull-requests: read
       contents: read
     outputs:
+      same_ref: ${{ github.event_name != 'workflow_dispatch' || !inputs.build_branch || inputs.build_branch == 'Use workflow ref' || (inputs.build_branch != 'Other branch' && format('refs/heads/{0}', inputs.build_branch) == github.ref) }}
       tests: ${{ (github.event_name == 'workflow_dispatch' && inputs.full_ci) || steps.filter.outputs.source == 'true' || steps.filter.outputs.buildModuleChanged == 'true' }}
       packagingChanged: ${{ steps.filter.outputs.packagingChanged }}
     steps:
@@ -73,6 +87,8 @@ jobs:
   ci_build:
     name: Build PowerShell
     runs-on: windows-latest
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
     timeout-minutes: 135
     defaults:
       run:
@@ -80,10 +96,52 @@ jobs:
     env:
       INCLUDE_SYMBOLS: ${{ inputs.symbols || false }}
     steps:
+      - name: Validate selected branch
+        id: target
+        env:
+          CHOICE: ${{ inputs.build_branch }}
+          CUSTOM: ${{ inputs.custom_branch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ref = $env:GITHUB_SHA
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:CHOICE) {
+            if ($env:CHOICE -ne 'Other branch' -and $env:CUSTOM) {
+              throw 'Choose Other branch to use the custom branch field.'
+            }
+            if ($env:CHOICE -ne 'Use workflow ref') {
+              $branch = if ($env:CHOICE -eq 'Other branch') { $env:CUSTOM } else { $env:CHOICE }
+              if ([string]::IsNullOrWhiteSpace($branch) -or $branch -match '^(refs/|-)' -or $branch -match '[\r\n]') {
+                throw 'Provide a short branch name such as release/v7.7.2.'
+              }
+              $candidate = "refs/heads/$branch"
+              git check-ref-format $candidate
+              if ($LASTEXITCODE -ne 0) { throw 'Invalid Git branch name.' }
+              if ($candidate -cne $env:GITHUB_REF -or $env:CHOICE -eq 'Other branch') { $ref = $candidate }
+            }
+          }
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ steps.target.outputs.ref }}
           fetch-depth: 1000
           persist-credentials: false
+      - name: Record exact source commit
+        id: source
+        env:
+          REQUESTED: ${{ steps.target.outputs.ref }}
+        run: |
+          $sha = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Cannot resolve source commit.' }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "SOURCE_SHA=$sha" >> $env:GITHUB_ENV
+          "Source [$sha]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/commit/$sha)" >> $env:GITHUB_STEP_SUMMARY
+          if ($env:REQUESTED -ne $env:GITHUB_SHA) {
+            'Separate source branch selected. The reusable xUnit, CodeQL and merge checks are skipped.' >> $env:GITHUB_STEP_SUMMARY
+          }
+          if (!(Test-Path '.github/actions/build/ci/action.yml')) {
+            throw 'The selected branch lacks the required PowerShell CI build action.'
+          }
       - name: Require native Windows x64
         run: |
           if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
@@ -120,7 +178,7 @@ jobs:
           foreach ($file in 'LICENSE.txt','ThirdPartyNotices.txt') {
             if (Test-Path $file) { Copy-Item $file $publish -Force }
           }
-          $name = "PowerShell-win-x64-$($env:GITHUB_SHA.Substring(0,12))"
+          $name = "PowerShell-win-x64-$($env:SOURCE_SHA.Substring(0,12))"
           $dest = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/dist"
           $zip = Join-Path $dest "$name.zip"
           [IO.Compression.ZipFile]::CreateFromDirectory($publish, $zip, 'Fastest', $false)
@@ -210,8 +268,20 @@ jobs:
           Write-Host "Portable artifact $env:ARTIFACT_ID uploaded to $env:ARTIFACT_URL"
 
       # Run after the normal package is safe. Do not overwrite the CI test artifact.
-      - name: Publish composite ReadyToRun with the .NET 11 x64 target
+      - name: Check benchmark compatibility
+        id: comparison
         if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        run: |
+          $cfg = Get-Content "$env:RUNNER_TEMP/verify/pwsh.runtimeconfig.json" -Raw | ConvertFrom-Json
+          if ($cfg.runtimeOptions.tfm -eq 'net11.0') {
+            'enabled=true' >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Warning 'Composite comparison requires net11.0. Keeping the standard build.'
+            'Composite comparison skipped because this source targets a different framework.' >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Publish composite ReadyToRun with the .NET 11 x64 target
+        if: steps.comparison.outputs.enabled == 'true'
         env:
           PublishReadyToRunComposite: 'true'
           PublishReadyToRunUseCrossgen2: 'true'
@@ -250,7 +320,7 @@ jobs:
           }
           Copy-Item -Path LICENSE.txt,ThirdPartyNotices.txt -Destination $publish -Force
           $folder = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/composite-dist"
-          $name = "PowerShell-win-x64-v3-composite-$($env:GITHUB_SHA.Substring(0,12))"
+          $name = "PowerShell-win-x64-v3-composite-$($env:SOURCE_SHA.Substring(0,12))"
           $zip = Join-Path $folder "$name.zip"
           [IO.Compression.ZipFile]::CreateFromDirectory($publish, $zip, 'Fastest', $false)
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -258,7 +328,7 @@ jobs:
           "COMPOSITE_NAME=$name" >> $env:GITHUB_ENV
 
       - name: Smoke-test extracted composite ZIP
-        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        if: steps.comparison.outputs.enabled == 'true'
         timeout-minutes: 5
         run: |
           $ErrorActionPreference = 'Stop'
@@ -277,7 +347,7 @@ jobs:
 
       - name: Upload composite ZIP and checksum
         id: composite
-        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        if: steps.comparison.outputs.enabled == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ env.COMPOSITE_NAME }}
@@ -286,7 +356,7 @@ jobs:
           compression-level: 0
 
       - name: Compare paired warm launches and script execution
-        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        if: steps.comparison.outputs.enabled == 'true'
         timeout-minutes: 12
         env:
           DOWNLOAD_URL: ${{ steps.composite.outputs.artifact-url }}
@@ -345,7 +415,7 @@ jobs:
           }
           $summary = @(
             '### Standard versus composite ReadyToRun'
-            "Commit $env:GITHUB_SHA • PowerShell/runtime $($versions[0]) • $cpu"
+            "Commit $env:SOURCE_SHA • PowerShell/runtime $($versions[0]) • $cpu"
             ''
             '| Median time | Standard | Composite | Time saved |'
             '|---|---:|---:|---:|'
@@ -362,7 +432,7 @@ jobs:
           $summary >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload benchmark results and workload
-        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        if: steps.comparison.outputs.enabled == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: PowerShell-x64-benchmarks-${{ github.run_attempt }}
@@ -377,7 +447,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ needs.ci_build.outputs.source_sha }}
           fetch-depth: 1000
+          persist-credentials: false
       - uses: ./.github/actions/test/windows
         with:
           purpose: UnelevatedPesterTests
@@ -392,7 +464,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ needs.ci_build.outputs.source_sha }}
           fetch-depth: 1000
+          persist-credentials: false
       - uses: ./.github/actions/test/windows
         with:
           purpose: ElevatedPesterTests
@@ -407,7 +481,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ needs.ci_build.outputs.source_sha }}
           fetch-depth: 1000
+          persist-credentials: false
       - uses: ./.github/actions/test/windows
         with:
           purpose: UnelevatedPesterTests
@@ -422,7 +498,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ needs.ci_build.outputs.source_sha }}
           fetch-depth: 1000
+          persist-credentials: false
       - uses: ./.github/actions/test/windows
         with:
           purpose: ElevatedPesterTests
@@ -432,7 +510,7 @@ jobs:
   xunit_tests:
     name: xUnit Tests
     needs: changes
-    if: needs.changes.outputs.tests == 'true'
+    if: needs.changes.outputs.tests == 'true' && needs.changes.outputs.same_ref == 'true'
     uses: ./.github/workflows/xunit-tests.yml
     with:
       runner_os: windows-latest
@@ -441,7 +519,7 @@ jobs:
   analyze:
     name: CodeQL Analysis
     needs: changes
-    if: needs.changes.outputs.tests == 'true'
+    if: needs.changes.outputs.tests == 'true' && needs.changes.outputs.same_ref == 'true'
     uses: ./.github/workflows/analyze-reusable.yml
     permissions:
       actions: read
@@ -468,7 +546,7 @@ jobs:
       - windows_test_unelevated_others
       - analyze
       - windows_packaging
-    if: always() && (github.event_name != 'workflow_dispatch' || inputs.full_ci)
+    if: always() && (github.event_name != 'workflow_dispatch' || (inputs.full_ci && needs.changes.outputs.same_ref == 'true'))
     uses: PowerShell/compliance/.github/workflows/ready-to-merge.yml@e051ddbdb7865c0a505ce3bf3b2b7abdb50f79d3
     with:
       needs_context: ${{ toJson(needs) }}
