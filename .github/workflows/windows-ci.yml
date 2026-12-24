@@ -51,7 +51,6 @@ jobs:
       pull-requests: read
       contents: read
     outputs:
-      build: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.source == 'true' || steps.filter.outputs.buildModuleChanged == 'true' }}
       tests: ${{ (github.event_name == 'workflow_dispatch' && inputs.full_ci) || steps.filter.outputs.source == 'true' || steps.filter.outputs.buildModuleChanged == 'true' }}
       packagingChanged: ${{ steps.filter.outputs.packagingChanged }}
     steps:
@@ -66,10 +65,9 @@ jobs:
         with:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # Run independently of path filters, including on workflow-only pushes.
   ci_build:
     name: Build PowerShell
-    needs: changes
-    if: needs.changes.outputs.build == 'true'
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
@@ -170,13 +168,41 @@ jobs:
           & "$root/pwsh.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
           if ($LASTEXITCODE -ne 0) { throw "Packaged pwsh exited with $LASTEXITCODE" }
 
+      - name: Check both release files
+        run: |
+          $zip = "$env:RUNNER_TEMP/dist/$env:PACKAGE_NAME.zip"
+          foreach ($file in @($zip, "$zip.sha256")) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -eq 0) {
+              throw "Missing or empty release file: $file"
+            }
+          }
+          $expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Split(' ')[0]
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+            throw 'ZIP checksum mismatch'
+          }
+
       - name: Upload portable ZIP and SHA-256
+        id: portable
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ env.PACKAGE_NAME }}
-          path: ${{ runner.temp }}/dist/*
+          path: |
+            ${{ runner.temp }}/dist/${{ env.PACKAGE_NAME }}.zip
+            ${{ runner.temp }}/dist/${{ env.PACKAGE_NAME }}.zip.sha256
           if-no-files-found: error
           compression-level: 0
+
+      - name: Confirm upload and link the artifact in the run summary
+        env:
+          ARTIFACT_ID: ${{ steps.portable.outputs.artifact-id }}
+          ARTIFACT_URL: ${{ steps.portable.outputs.artifact-url }}
+        run: |
+          if (!$env:ARTIFACT_ID -or !$env:ARTIFACT_URL) {
+            throw 'GitHub did not confirm the portable artifact upload. Check the upload step.'
+          }
+          "### Windows x64 Release" >> $env:GITHUB_STEP_SUMMARY
+          "[Download $env:PACKAGE_NAME]($env:ARTIFACT_URL) (ZIP and SHA-256)" >> $env:GITHUB_STEP_SUMMARY
+          Write-Host "Portable artifact $env:ARTIFACT_ID uploaded to $env:ARTIFACT_URL"
 
   windows_test_unelevated_ci:
     name: Windows Unelevated CI
