@@ -1,172 +1,562 @@
-name: Windows-CI
+# Fork of PowerShell/PowerShell .github/workflows/windows-ci.yml (MIT).
+# Keep the upstream CI action and its build artifact intact for Pester.
+name: PowerShell x64 - Build and Benchmark
+run-name: "Windows x64 - ${{ startsWith(inputs.build_branch, 'Other ') && inputs.custom_branch || inputs.build_branch != 'Use workflow ref' && inputs.build_branch || github.ref_name }} - ${{ github.run_number }}"
+
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - master
-      - release/**
-      - github-mirror
-      - "servicing-*"
-    paths:
-      - "**"
-      - "*"
-      - ".globalconfig"
-      - "!.vsts-ci/misc-analysis.yml"
-      - "!.github/ISSUE_TEMPLATE/**"
-      - "!.dependabot/config.yml"
-      - "!test/perf/**"
-      - "!.pipelines/**"
-  pull_request:
-    branches:
-      - master
-      - release/**
-      - github-mirror
-      - "servicing-*"
-      - "*-feature"
-
-# Path filters for PRs need to go into the changes job
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ contains(github.ref, 'merge')}}
+    inputs:
+      compare_r2r:
+        description: Optimize and benchmark (composite R2R, .NET 11)
+        type: boolean
+        default: true
+      full_ci:
+        description: Full CI (xUnit and CodeQL on workflow ref only)
+        type: boolean
+        default: true
+      symbols:
+        description: Include debug symbols (PDB)
+        type: boolean
+        default: false
+      build_branch:
+        description: Source branch or official PowerShell release
+        type: choice
+        default: 'Use workflow ref'
+        options:
+          - 'Use workflow ref'
+          - master
+          - 'Official tag v7.7.1'
+          - 'Other official tag'
+          - release/v7.7.1
+          - release/v7.7.2
+          - 'Other branch'
+      custom_branch:
+        description: 'For Other branch or Other official tag, enter the branch name or vX.Y.Z'
+        type: string
+        required: false
 
 permissions:
   contents: read
 
-run-name: "${{ github.ref_name }} - ${{ github.run_number }}"
-
 env:
-  DOTNET_CLI_TELEMETRY_OPTOUT: 1
-  DOTNET_NOLOGO: 1
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
   GIT_CONFIG_PARAMETERS: "'core.autocrlf=false'"
   NugetSecurityAnalysisWarningLevel: none
-  POWERSHELL_TELEMETRY_OPTOUT: 1
-  __SuppressAnsiEscapeSequences: 1
+  POWERSHELL_TELEMETRY_OPTOUT: '1'
+  __SuppressAnsiEscapeSequences: '1'
   nugetMultiFeedWarnLevel: none
   SYSTEM_ARTIFACTSDIRECTORY: ${{ github.workspace }}/artifacts
   BUILD_ARTIFACTSTAGINGDIRECTORY: ${{ github.workspace }}/artifacts
+
 jobs:
   changes:
-    name: Change Detection
+    name: Select test scope
     runs-on: ubuntu-latest
-    if: startsWith(github.repository_owner, 'azure') || github.repository_owner == 'PowerShell'
-    # Required permissions
     permissions:
       pull-requests: read
       contents: read
-
-    # Set job outputs to values from filter step
     outputs:
-      source: ${{ steps.filter.outputs.source }}
-      buildModuleChanged: ${{ steps.filter.outputs.buildModuleChanged }}
-      packagingChanged: ${{ steps.filter.outputs.packagingChanged }}
+      same_ref: ${{ github.event_name != 'workflow_dispatch' || !inputs.build_branch || inputs.build_branch == 'Use workflow ref' || (!startsWith(inputs.build_branch, 'Other ') && !startsWith(inputs.build_branch, 'Official tag ') && format('refs/heads/{0}', inputs.build_branch) == github.ref) }}
+      tests: ${{ inputs.full_ci }}
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Change Detection
-        id: filter
-        uses: "./.github/actions/infrastructure/path-filters"
-        with:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - run: echo "Manual build with optional CI tests"
 
   ci_build:
     name: Build PowerShell
-    needs: changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
     runs-on: windows-latest
+    outputs:
+      source_repo: ${{ steps.target.outputs.repo }}
+      source_sha: ${{ steps.source.outputs.sha }}
+    timeout-minutes: 135
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      INCLUDE_SYMBOLS: ${{ inputs.symbols || false }}
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve branch or official release
+        id: target
+        env:
+          CHOICE: ${{ inputs.build_branch }}
+          CUSTOM: ${{ inputs.custom_branch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $ref = $env:GITHUB_SHA
+          $logical = $env:GITHUB_REF
+          $tag = ''
+          $official = $env:CHOICE -in 'Official tag v7.7.1','Other official tag'
+          if ($env:CUSTOM -and $env:CHOICE -notin 'Other branch','Other official tag') {
+            throw 'Clear the custom field or choose Other branch or Other official tag.'
+          }
+          if ($official) {
+            $tag = if ($env:CHOICE -eq 'Official tag v7.7.1') { 'v7.7.1' } else { $env:CUSTOM }
+            if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Enter an official stable tag such as v7.7.1.' }
+            $repo = 'PowerShell/PowerShell'
+            $logical = "refs/tags/$tag"
+            $ref = $logical
+          } elseif ($env:CHOICE -and $env:CHOICE -ne 'Use workflow ref') {
+            $branch = if ($env:CHOICE -eq 'Other branch') { $env:CUSTOM } else { $env:CHOICE }
+            if ([string]::IsNullOrWhiteSpace($branch) -or $branch -match '^(refs/|-)' -or $branch -match '[\r\n]') {
+              throw 'Provide a short branch name such as release/v7.7.1.'
+            }
+            $logical = "refs/heads/$branch"
+            git check-ref-format $logical
+            if ($LASTEXITCODE -ne 0) { throw 'Invalid branch name.' }
+            if ($logical -cne $env:GITHUB_REF) { $ref = $logical }
+          }
+          if ($logical -cmatch '\Arefs/(?:heads/release/|tags/)(v[0-9]+\.[0-9]+\.[0-9]+)\z') {
+            $tag = $Matches[1]
+          }
+          "repo=$repo" >> $env:GITHUB_OUTPUT
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: ${{ steps.target.outputs.repo }}
+          ref: ${{ steps.target.outputs.ref }}
           fetch-depth: 1000
-      - name: Build
-        uses: "./.github/actions/build/ci"
+          persist-credentials: false
+      - name: Record exact source commit
+        id: source
+        env:
+          REQUESTED: ${{ steps.target.outputs.ref }}
+          SOURCE_REPO: ${{ steps.target.outputs.repo }}
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          $sha = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Cannot resolve source commit.' }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "SOURCE_SHA=$sha" >> $env:GITHUB_ENV
+          "Source [$sha]($env:GITHUB_SERVER_URL/$env:SOURCE_REPO/commit/$sha)" >> $env:GITHUB_STEP_SUMMARY
+          if ($env:REQUESTED -ne $env:GITHUB_SHA) {
+            'Separate source branch selected. The reusable xUnit, CodeQL and merge checks are skipped.' >> $env:GITHUB_STEP_SUMMARY
+          }
+          if (!(Test-Path '.github/actions/build/ci/action.yml')) {
+            throw 'The selected branch lacks the required PowerShell CI build action.'
+          }
+          if ($env:RELEASE_TAG) {
+            # Fetch only the named upstream tag into an isolated namespace. Peel annotated tags.
+            $tag = $env:RELEASE_TAG
+            $remote = 'https://github.com/PowerShell/PowerShell.git'
+            git fetch --no-tags --no-recurse-submodules $remote "+refs/tags/${tag}:refs/verified/$tag"
+            if ($LASTEXITCODE -ne 0) { throw "Cannot verify official tag $tag. Check release availability and network access." }
+            $expected = git rev-parse --verify "refs/verified/$tag^{commit}"
+            if ($LASTEXITCODE -ne 0 -or !$expected -or $expected -cne $sha) {
+              throw "Selected HEAD $sha differs from upstream $tag ($expected). Select the official tag for an exact release."
+            }
+            "VERIFIED_TAG=$tag" >> $env:GITHUB_ENV
+            "EXPECTED_VERSION=$($tag.Substring(1))" >> $env:GITHUB_ENV
+            "Verified upstream $tag at $sha" >> $env:GITHUB_STEP_SUMMARY
+          }
+      - name: Require native Windows x64
+        run: |
+          if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
+            throw 'This workflow requires an x64 Windows host.'
+          }
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ps-win-x64-v1-${{ hashFiles('global.json', '**/nuget.config', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json') }}
+          restore-keys: |
+            ps-win-x64-v1-
+
+      - name: Set verified CI version in the temporary checkout
+        if: steps.target.outputs.tag != ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$env:VERIFIED_TAG) { throw 'Missing verified tag' }
+          $file = 'tools/metadata.json'
+          $metadata = Get-Content $file -Raw | ConvertFrom-Json
+          if (!$metadata.NextReleaseTag) { throw 'Unknown CI metadata format' }
+          Write-Host "CI NextReleaseTag was $($metadata.NextReleaseTag), using $env:VERIFIED_TAG"
+          Copy-Item $file "$env:RUNNER_TEMP/original-metadata.json"
+          $metadata.NextReleaseTag = $env:VERIFIED_TAG
+          $metadata | ConvertTo-Json -Depth 100 | Set-Content $file -Encoding utf8NoBOM
+      - name: Build Release and stage upstream test artifact
+        uses: ./.github/actions/build/ci
+
+      - name: Restore upstream metadata
+        if: always() && steps.target.outputs.tag != ''
+        run: |
+          $backup = "$env:RUNNER_TEMP/original-metadata.json"
+          if (Test-Path $backup) { Copy-Item $backup tools/metadata.json -Force }
+      - name: Package portable distribution
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_WORKSPACE 'build'
+          $options = Get-Content "$stage/psoptions.json" -Raw | ConvertFrom-Json
+          if ($options.Configuration -ne 'Release' -or $options.Runtime -notin 'win7-x64','win-x64') {
+            throw "Unexpected CI configuration: $($options.Configuration) $($options.Runtime)"
+          }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'ci-unpacked'
+          [IO.Compression.ZipFile]::ExtractToDirectory("$stage/build.zip", $unpacked)
+          $hosts = @(Get-ChildItem $unpacked -Recurse -File -Filter pwsh.exe |
+            Where-Object { Test-Path (Join-Path $_.DirectoryName 'System.Management.Automation.dll') })
+          if ($hosts.Count -ne 1) { throw "Expected one published pwsh.exe, found $($hosts.Count)" }
+          $publish = $hosts[0].DirectoryName
+          if ($env:INCLUDE_SYMBOLS -ne 'true') {
+            Get-ChildItem $publish -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+          }
+          foreach ($file in 'LICENSE.txt','ThirdPartyNotices.txt') {
+            if (Test-Path $file) { Copy-Item $file $publish -Force }
+          }
+          $name = "PowerShell-win-x64-$($env:SOURCE_SHA.Substring(0,12))"
+          if ($env:VERIFIED_TAG) { $name = "$name-$env:VERIFIED_TAG" }
+          $dest = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/dist"
+          $zip = Join-Path $dest "$name.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($publish, $zip, 'Fastest', $false)
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content "$zip.sha256" -Encoding ascii
+          "PACKAGE_NAME=$name" >> $env:GITHUB_ENV
+
+      - name: Verify extracted ZIP, ReadyToRun, architecture and bundled modules
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'verify'
+          $zip = "$env:RUNNER_TEMP/dist/$env:PACKAGE_NAME.zip"
+          [IO.Compression.ZipFile]::ExtractToDirectory($zip, $root)
+          foreach ($file in 'pwsh.exe','coreclr.dll','hostfxr.dll','hostpolicy.dll','pwsh.runtimeconfig.json','pwsh.deps.json') {
+            if (!(Test-Path "$root/$file" -PathType Leaf)) { throw "Missing $file" }
+          }
+          $pe = $null
+          $stream = [IO.File]::OpenRead("$root/System.Management.Automation.dll")
+          try {
+            $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+            $rva = $pe.PEHeaders.CorHeader.ManagedNativeHeaderDirectory.RelativeVirtualAddress
+            if (!$rva -or $pe.GetSectionData($rva).GetReader().ReadUInt32() -ne 0x00525452) {
+              throw 'Engine ReadyToRun signature missing'
+            }
+          } finally {
+            if ($pe) { $pe.Dispose() }
+            $stream.Dispose()
+          }
+          $env:PSModulePath = "$root/Modules"
+          $env:EXPECTED_HOME = $root
+          $test = @'
+          $ErrorActionPreference = 'Stop'
+          $reported = $PSVersionTable.PSVersion.ToString()
+          if ($env:EXPECTED_VERSION -and $reported -cne $env:EXPECTED_VERSION) {
+            throw "Wrong package version. Expected $env:EXPECTED_VERSION, got $reported at $PSHOME"
+          }
+          "Verified packaged PowerShell $reported at $PSHOME" >> $env:GITHUB_STEP_SUMMARY
+          if ($PSHOME -ne $env:EXPECTED_HOME) { throw "Unexpected PSHOME $PSHOME" }
+          if ([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') { throw 'Expected x64' }
+          if (!(Test-Path "$PSHOME/Modules/PSReadLine/PSReadLine.psd1")) { throw 'Missing PSReadLine' }
+          foreach ($module in 'Microsoft.PowerShell.Management','Microsoft.PowerShell.Utility') {
+            $loaded = Import-Module $module -PassThru
+            if (!$loaded.Path.StartsWith("$PSHOME\", [StringComparison]::OrdinalIgnoreCase)) {
+              throw "External module loaded for $module"
+            }
+          }
+          if ((1..10 | Measure-Object -Sum).Sum -ne 55) { throw 'Pipeline check failed' }
+          Add-Type -TypeDefinition 'public class BuildTest { public static int Value => 42; }'
+          if ([BuildTest]::Value -ne 42) { throw 'Add-Type check failed' }
+          "PowerShell $($PSVersionTable.PSVersion) x64 passed"
+          '@
+          $test | Set-Content "$env:RUNNER_TEMP/smoke.txt" -Encoding utf8
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($test))
+          & "$root/pwsh.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
+          if ($LASTEXITCODE -ne 0) { throw "Packaged pwsh exited with $LASTEXITCODE" }
+
+      - name: Check both release files
+        run: |
+          $zip = "$env:RUNNER_TEMP/dist/$env:PACKAGE_NAME.zip"
+          foreach ($file in @($zip, "$zip.sha256")) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -eq 0) {
+              throw "Missing or empty release file: $file"
+            }
+          }
+          $expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Split(' ')[0]
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+            throw 'ZIP checksum mismatch'
+          }
+
+      - name: Upload portable ZIP and SHA-256
+        id: portable
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: |
+            ${{ runner.temp }}/dist/${{ env.PACKAGE_NAME }}.zip
+            ${{ runner.temp }}/dist/${{ env.PACKAGE_NAME }}.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Confirm upload and link the artifact in the run summary
+        env:
+          ARTIFACT_ID: ${{ steps.portable.outputs.artifact-id }}
+          ARTIFACT_URL: ${{ steps.portable.outputs.artifact-url }}
+        run: |
+          if (!$env:ARTIFACT_ID -or !$env:ARTIFACT_URL) {
+            throw 'GitHub did not confirm the portable artifact upload. Check the upload step.'
+          }
+          "### Windows x64 Release" >> $env:GITHUB_STEP_SUMMARY
+          "[Download $env:PACKAGE_NAME]($env:ARTIFACT_URL) (ZIP and SHA-256)" >> $env:GITHUB_STEP_SUMMARY
+          Write-Host "Portable artifact $env:ARTIFACT_ID uploaded to $env:ARTIFACT_URL"
+
+      # Run after the normal package is safe. Do not overwrite the CI test artifact.
+      - name: Check benchmark compatibility
+        id: comparison
+        if: github.event_name == 'workflow_dispatch' && inputs.compare_r2r
+        run: |
+          $cfg = Get-Content "$env:RUNNER_TEMP/verify/pwsh.runtimeconfig.json" -Raw | ConvertFrom-Json
+          if ($cfg.runtimeOptions.tfm -eq 'net11.0') {
+            'enabled=true' >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Warning 'Composite comparison requires net11.0. Keeping the standard build.'
+            'Composite comparison skipped because this source targets a different framework.' >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Publish composite ReadyToRun with the .NET 11 x64 target
+        if: steps.comparison.outputs.enabled == 'true'
+        env:
+          PublishReadyToRunComposite: 'true'
+          PublishReadyToRunUseCrossgen2: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baseline = Join-Path $env:RUNNER_TEMP 'verify'
+          $cfg = Get-Content "$baseline/pwsh.runtimeconfig.json" -Raw | ConvertFrom-Json
+          if ($cfg.runtimeOptions.tfm -ne 'net11.0') {
+            throw 'Comparison targets net11.0. For other branches, clear compare_r2r. Standard ZIP already uploaded.'
+          }
+          if (Get-ChildItem $baseline -Filter '*.r2r.dll') { throw 'Standard package already contains a composite image.' }
+          $probe = '[Runtime.Intrinsics.X86.Avx2]::IsSupported -and [Runtime.Intrinsics.X86.Bmi1]::IsSupported -and [Runtime.Intrinsics.X86.Bmi2]::IsSupported -and [Runtime.Intrinsics.X86.Fma]::IsSupported -and [Runtime.Intrinsics.X86.Lzcnt]::IsSupported'
+          $supported = & "$baseline/pwsh.exe" -NoProfile -NonInteractive -Command $probe
+          if ($LASTEXITCODE -ne 0 -or "$supported" -ne 'True') { throw 'Runner lacks required AVX2-related CPU features.' }
+          # Preserve the CI version, original RID, module restoration and public package source.
+          $ci = Import-Module ./tools/ci.psm1 -PassThru -Force
+          $tag = if ($env:VERIFIED_TAG) { $env:VERIFIED_TAG } else { & $ci { Get-ReleaseTag } }
+          Import-Module ./build.psm1
+          $opts = Get-Content "$env:RUNNER_WORKSPACE/build/psoptions.json" -Raw | ConvertFrom-Json
+          $publish = Join-Path $env:RUNNER_TEMP 'composite-publish'
+          $buildArgs = @{
+            Configuration = 'Release'
+            Runtime = $opts.Runtime
+            Output = $publish
+            ReleaseTag = $tag
+            PSModuleRestore = $true
+            UseNuGetOrg = $true
+            CI = $true
+          }
+          Start-PSBuild @buildArgs
+          $images = @(Get-ChildItem $publish -File -Filter '*.r2r.dll' | Where-Object Length -gt 0)
+          if (!$images.Count) { throw 'No composite image produced. Refusing to label a standard build as composite.' }
+          $images | Format-Table Name,Length
+          if ($env:INCLUDE_SYMBOLS -ne 'true') {
+            Get-ChildItem $publish -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+          }
+          Copy-Item -Path LICENSE.txt,ThirdPartyNotices.txt -Destination $publish -Force
+          $folder = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/composite-dist"
+          $name = "PowerShell-win-x64-v3-composite-$($env:SOURCE_SHA.Substring(0,12))"
+          if ($env:VERIFIED_TAG) { $name = "$name-$env:VERIFIED_TAG" }
+          $zip = Join-Path $folder "$name.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($publish, $zip, 'Fastest', $false)
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content "$zip.sha256" -Encoding ascii
+          "COMPOSITE_NAME=$name" >> $env:GITHUB_ENV
+
+      - name: Smoke-test extracted composite ZIP
+        if: steps.comparison.outputs.enabled == 'true'
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'verify-composite'
+          $zip = "$env:RUNNER_TEMP/composite-dist/$env:COMPOSITE_NAME.zip"
+          $expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0]
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Composite checksum mismatch' }
+          [IO.Compression.ZipFile]::ExtractToDirectory($zip, $root)
+          if (!(Get-ChildItem $root -Filter '*.r2r.dll' -File)) { throw 'Missing composite image in ZIP' }
+          $env:PSModulePath = "$root/Modules"
+          $env:EXPECTED_HOME = $root
+          $test = Get-Content "$env:RUNNER_TEMP/smoke.txt" -Raw
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($test))
+          & "$root/pwsh.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
+          if ($LASTEXITCODE -ne 0) { throw "Composite pwsh exited with $LASTEXITCODE" }
+
+      - name: Upload composite ZIP and checksum
+        id: composite
+        if: steps.comparison.outputs.enabled == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.COMPOSITE_NAME }}
+          path: ${{ runner.temp }}/composite-dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Compare paired warm launches and script execution
+        if: steps.comparison.outputs.enabled == 'true'
+        timeout-minutes: 12
+        env:
+          DOWNLOAD_URL: ${{ steps.composite.outputs.artifact-url }}
+          DOWNLOAD_ID: ${{ steps.composite.outputs.artifact-id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$env:DOWNLOAD_ID -or !$env:DOWNLOAD_URL) { throw 'Composite upload unconfirmed' }
+          "[Download composite ZIP and checksum]($env:DOWNLOAD_URL)" >> $env:GITHUB_STEP_SUMMARY
+          $report = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/benchmark"
+          $roots = @{ Standard = "$env:RUNNER_TEMP/verify"; Composite = "$env:RUNNER_TEMP/verify-composite" }
+          $work = @'
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Work {
+            $values = 1..2500 | ForEach-Object { [pscustomobject]@{ Key = $_; Square = $_ * $_ } }
+            $top = $values | Where-Object { $_.Key % 2 -eq 0 } | Sort-Object Square -Descending | Select-Object -First 10
+            $back = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $top -Compress)
+            if ($back.Count -ne 10 -or $back[0].Square -ne 6250000 -or $back[9].Key -ne 2482) { throw 'Wrong result' }
+          }
+          Invoke-Work
+          $timer = [Diagnostics.Stopwatch]::StartNew()
+          for ($i=0; $i -lt 5; $i++) { Invoke-Work }
+          $timer.Stop()
+          [Console]::WriteLine($timer.Elapsed.TotalMilliseconds / 5)
+          '@
+          $work | Set-Content "$report/workload.ps1" -Encoding utf8
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($work))
+          $flags = @('-NoLogo','-NoProfile','-NonInteractive')
+          $versions = foreach ($variant in 'Standard','Composite') {
+            $env:PSModulePath = "$($roots[$variant])/Modules"
+            & "$($roots[$variant])/pwsh.exe" @flags -Command '$PSVersionTable.GitCommitId + "/" + [Environment]::Version.ToString()'
+            if ($LASTEXITCODE) { throw 'Version probe failed' }
+          }
+          if ($versions.Count -ne 2 -or $versions[0] -ne $versions[1]) { throw "Build versions differ: $versions" }
+          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+          $rows = foreach ($round in (-1)..12) {
+            $order = if ($round % 2) { 'Standard','Composite' } else { 'Composite','Standard' }
+            foreach ($variant in $order) {
+              $exe = Join-Path $roots[$variant] 'pwsh.exe'
+              $env:PSModulePath = Join-Path $roots[$variant] 'Modules'
+              $clock = [Diagnostics.Stopwatch]::StartNew()
+              & $exe @flags -Command 'exit 0'
+              $clock.Stop()
+              if ($LASTEXITCODE) { throw "Startup failed for $variant" }
+              $ms = & $exe @flags -EncodedCommand $encoded
+              if ($LASTEXITCODE -or [double]$ms -le 0) { throw "Script failed for $variant" }
+              if ($round -gt 0) {
+                [pscustomobject]@{ Round=$round; Variant=$variant; LaunchMs=$clock.Elapsed.TotalMilliseconds; ScriptMs=[double]$ms }
+              }
+            }
+          }
+          $rows | Export-Csv "$report/samples.csv" -NoTypeInformation
+          function Get-Median([double[]]$Values) {
+            $v = @($Values | Sort-Object)
+            if ($v.Count -ne 12) { throw 'Incomplete samples' }
+            ($v[5] + $v[6]) / 2
+          }
+          $summary = @(
+            '### Standard versus composite ReadyToRun'
+            "Commit $env:SOURCE_SHA • PowerShell/runtime $($versions[0]) • $cpu"
+            ''
+            '| Median time | Standard | Composite | Time saved |'
+            '|---|---:|---:|---:|'
+            foreach ($metric in 'LaunchMs','ScriptMs') {
+              $a = Get-Median ($rows | Where-Object Variant -eq Standard | ForEach-Object { $_.$metric })
+              $b = Get-Median ($rows | Where-Object Variant -eq Composite | ForEach-Object { $_.$metric })
+              '| {0} | {1:N2} ms | {2:N2} ms | {3:N2}% |' -f $metric,$a,$b,(100*($a-$b)/$a)
+            }
+            ''
+            'Two warm-up pairs and 12 measured pairs on one runner, alternating order. Negative savings mean slower.'
+            'Launch includes process creation and exit with warm file caches. Script timing excludes launch and averages five passes after one warm-up. Both use the .NET 11 Windows x64 target with AVX2.'
+          )
+          $summary | Set-Content "$report/results.md" -Encoding utf8
+          $summary >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload benchmark results and workload
+        if: steps.comparison.outputs.enabled == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: PowerShell-x64-benchmarks-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark/*
+          if-no-files-found: error
+
   windows_test_unelevated_ci:
     name: Windows Unelevated CI
-    needs:
-      - ci_build
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: [ci_build, changes]
+    if: needs.changes.outputs.tests == 'true'
     runs-on: windows-latest
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: ${{ needs.ci_build.outputs.source_repo }}
+          ref: ${{ needs.ci_build.outputs.source_sha }}
           fetch-depth: 1000
-      - name: Windows Unelevated CI
-        uses: "./.github/actions/test/windows"
+          persist-credentials: false
+      - uses: ./.github/actions/test/windows
         with:
           purpose: UnelevatedPesterTests
           tagSet: CI
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   windows_test_elevated_ci:
     name: Windows Elevated CI
-    needs:
-      - ci_build
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: [ci_build, changes]
+    if: needs.changes.outputs.tests == 'true'
     runs-on: windows-latest
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: ${{ needs.ci_build.outputs.source_repo }}
+          ref: ${{ needs.ci_build.outputs.source_sha }}
           fetch-depth: 1000
-      - name: Windows Elevated CI
-        uses: "./.github/actions/test/windows"
+          persist-credentials: false
+      - uses: ./.github/actions/test/windows
         with:
           purpose: ElevatedPesterTests
           tagSet: CI
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   windows_test_unelevated_others:
     name: Windows Unelevated Others
-    needs:
-      - ci_build
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: [ci_build, changes]
+    if: needs.changes.outputs.tests == 'true'
     runs-on: windows-latest
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: ${{ needs.ci_build.outputs.source_repo }}
+          ref: ${{ needs.ci_build.outputs.source_sha }}
           fetch-depth: 1000
-      - name: Windows Unelevated Others
-        uses: "./.github/actions/test/windows"
+          persist-credentials: false
+      - uses: ./.github/actions/test/windows
         with:
           purpose: UnelevatedPesterTests
           tagSet: Others
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   windows_test_elevated_others:
     name: Windows Elevated Others
-    needs:
-      - ci_build
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: [ci_build, changes]
+    if: needs.changes.outputs.tests == 'true'
     runs-on: windows-latest
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: ${{ needs.ci_build.outputs.source_repo }}
+          ref: ${{ needs.ci_build.outputs.source_sha }}
           fetch-depth: 1000
-      - name: Windows Elevated Others
-        uses: "./.github/actions/test/windows"
+          persist-credentials: false
+      - uses: ./.github/actions/test/windows
         with:
           purpose: ElevatedPesterTests
           tagSet: Others
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   xunit_tests:
     name: xUnit Tests
-    needs:
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: changes
+    if: needs.changes.outputs.tests == 'true' && needs.changes.outputs.same_ref == 'true'
     uses: ./.github/workflows/xunit-tests.yml
     with:
       runner_os: windows-latest
       test_results_artifact_name: testResults-xunit
+
   analyze:
     name: CodeQL Analysis
     needs: changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    if: needs.changes.outputs.tests == 'true' && needs.changes.outputs.same_ref == 'true'
     uses: ./.github/workflows/analyze-reusable.yml
     permissions:
       actions: read
@@ -174,23 +564,19 @@ jobs:
       security-events: write
     with:
       runner_os: windows-latest
-  windows_packaging:
-    name: Windows Packaging
-    needs:
-      - changes
-    if: ${{ needs.changes.outputs.packagingChanged == 'true' }}
-    uses: ./.github/workflows/windows-packaging-reusable.yml
+
   ready_to_merge:
     name: windows ready to merge
     needs:
+      - changes
+      - ci_build
       - xunit_tests
       - windows_test_elevated_ci
       - windows_test_elevated_others
       - windows_test_unelevated_ci
       - windows_test_unelevated_others
       - analyze
-      - windows_packaging
-    if: always()
-    uses: PowerShell/compliance/.github/workflows/ready-to-merge.yml@e051ddbdb7865c0a505ce3bf3b2b7abdb50f79d3 # v1.0.0
+    if: always() && (github.event_name != 'workflow_dispatch' || (inputs.full_ci && needs.changes.outputs.same_ref == 'true'))
+    uses: PowerShell/compliance/.github/workflows/ready-to-merge.yml@e051ddbdb7865c0a505ce3bf3b2b7abdb50f79d3
     with:
       needs_context: ${{ toJson(needs) }}
