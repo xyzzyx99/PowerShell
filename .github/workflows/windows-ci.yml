@@ -1,172 +1,256 @@
+# Fork of PowerShell/PowerShell .github/workflows/windows-ci.yml (MIT).
+# Keep the upstream CI action and its build artifact intact for Pester.
 name: Windows-CI
+run-name: "Windows x64 - ${{ github.ref_name }} - ${{ github.run_number }}"
+
 on:
   workflow_dispatch:
+    inputs:
+      full_ci:
+        description: Run Pester, xUnit and CodeQL in addition to portable package checks
+        type: boolean
+        default: true
+      symbols:
+        description: Keep PDB files in the portable ZIP
+        type: boolean
+        default: false
   push:
-    branches:
-      - master
-      - release/**
-      - github-mirror
-      - "servicing-*"
-    paths:
-      - "**"
-      - "*"
-      - ".globalconfig"
-      - "!.vsts-ci/misc-analysis.yml"
-      - "!.github/ISSUE_TEMPLATE/**"
-      - "!.dependabot/config.yml"
-      - "!test/perf/**"
-      - "!.pipelines/**"
+    branches: [master, 'release/**', github-mirror, 'servicing-*']
+    paths-ignore:
+      - .vsts-ci/misc-analysis.yml
+      - .github/ISSUE_TEMPLATE/**
+      - .dependabot/config.yml
+      - test/perf/**
+      - .pipelines/**
   pull_request:
-    branches:
-      - master
-      - release/**
-      - github-mirror
-      - "servicing-*"
-      - "*-feature"
-
-# Path filters for PRs need to go into the changes job
+    branches: [master, 'release/**', github-mirror, 'servicing-*', '*-feature']
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ contains(github.ref, 'merge')}}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.full_ci }}-${{ inputs.symbols }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
 
-run-name: "${{ github.ref_name }} - ${{ github.run_number }}"
-
 env:
-  DOTNET_CLI_TELEMETRY_OPTOUT: 1
-  DOTNET_NOLOGO: 1
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
   GIT_CONFIG_PARAMETERS: "'core.autocrlf=false'"
   NugetSecurityAnalysisWarningLevel: none
-  POWERSHELL_TELEMETRY_OPTOUT: 1
-  __SuppressAnsiEscapeSequences: 1
+  POWERSHELL_TELEMETRY_OPTOUT: '1'
+  __SuppressAnsiEscapeSequences: '1'
   nugetMultiFeedWarnLevel: none
   SYSTEM_ARTIFACTSDIRECTORY: ${{ github.workspace }}/artifacts
   BUILD_ARTIFACTSTAGINGDIRECTORY: ${{ github.workspace }}/artifacts
+
 jobs:
   changes:
     name: Change Detection
     runs-on: ubuntu-latest
-    if: startsWith(github.repository_owner, 'azure') || github.repository_owner == 'PowerShell'
-    # Required permissions
     permissions:
       pull-requests: read
       contents: read
-
-    # Set job outputs to values from filter step
     outputs:
-      source: ${{ steps.filter.outputs.source }}
-      buildModuleChanged: ${{ steps.filter.outputs.buildModuleChanged }}
+      build: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.source == 'true' || steps.filter.outputs.buildModuleChanged == 'true' }}
+      tests: ${{ (github.event_name == 'workflow_dispatch' && inputs.full_ci) || steps.filter.outputs.source == 'true' || steps.filter.outputs.buildModuleChanged == 'true' }}
       packagingChanged: ${{ steps.filter.outputs.packagingChanged }}
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Change Detection
-        id: filter
-        uses: "./.github/actions/infrastructure/path-filters"
+      - name: Manual build
+        if: github.event_name == 'workflow_dispatch'
+        run: echo "Building requested revision without path filtering"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name != 'workflow_dispatch'
+      - id: filter
+        if: github.event_name != 'workflow_dispatch'
+        uses: ./.github/actions/infrastructure/path-filters
         with:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   ci_build:
     name: Build PowerShell
     needs: changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    if: needs.changes.outputs.build == 'true'
     runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      INCLUDE_SYMBOLS: ${{ inputs.symbols || false }}
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1000
-      - name: Build
-        uses: "./.github/actions/build/ci"
+          persist-credentials: false
+      - name: Require native Windows x64
+        run: |
+          if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
+            throw 'This workflow requires an x64 Windows host.'
+          }
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ps-win-x64-v1-${{ hashFiles('global.json', '**/nuget.config', '**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json') }}
+          restore-keys: |
+            ps-win-x64-v1-
+
+      - name: Build Release and stage upstream test artifact
+        uses: ./.github/actions/build/ci
+
+      - name: Package portable distribution
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_WORKSPACE 'build'
+          $options = Get-Content "$stage/psoptions.json" -Raw | ConvertFrom-Json
+          if ($options.Configuration -ne 'Release' -or $options.Runtime -notin 'win7-x64','win-x64') {
+            throw "Unexpected CI configuration: $($options.Configuration) $($options.Runtime)"
+          }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'ci-unpacked'
+          [IO.Compression.ZipFile]::ExtractToDirectory("$stage/build.zip", $unpacked)
+          $hosts = @(Get-ChildItem $unpacked -Recurse -File -Filter pwsh.exe |
+            Where-Object { Test-Path (Join-Path $_.DirectoryName 'System.Management.Automation.dll') })
+          if ($hosts.Count -ne 1) { throw "Expected one published pwsh.exe, found $($hosts.Count)" }
+          $publish = $hosts[0].DirectoryName
+          if ($env:INCLUDE_SYMBOLS -ne 'true') {
+            Get-ChildItem $publish -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+          }
+          foreach ($file in 'LICENSE.txt','ThirdPartyNotices.txt') {
+            if (Test-Path $file) { Copy-Item $file $publish -Force }
+          }
+          $name = "PowerShell-win-x64-$($env:GITHUB_SHA.Substring(0,12))"
+          $dest = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/dist"
+          $zip = Join-Path $dest "$name.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($publish, $zip, 'Fastest', $false)
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content "$zip.sha256" -Encoding ascii
+          "PACKAGE_NAME=$name" >> $env:GITHUB_ENV
+
+      - name: Verify extracted ZIP, ReadyToRun, architecture and bundled modules
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'verify'
+          $zip = "$env:RUNNER_TEMP/dist/$env:PACKAGE_NAME.zip"
+          [IO.Compression.ZipFile]::ExtractToDirectory($zip, $root)
+          foreach ($file in 'pwsh.exe','coreclr.dll','hostfxr.dll','hostpolicy.dll','pwsh.runtimeconfig.json','pwsh.deps.json') {
+            if (!(Test-Path "$root/$file" -PathType Leaf)) { throw "Missing $file" }
+          }
+          $pe = $null
+          $stream = [IO.File]::OpenRead("$root/System.Management.Automation.dll")
+          try {
+            $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+            $rva = $pe.PEHeaders.CorHeader.ManagedNativeHeaderDirectory.RelativeVirtualAddress
+            if (!$rva -or $pe.GetSectionData($rva).GetReader().ReadUInt32() -ne 0x00525452) {
+              throw 'Engine ReadyToRun signature missing'
+            }
+          } finally {
+            if ($pe) { $pe.Dispose() }
+            $stream.Dispose()
+          }
+          $env:PSModulePath = "$root/Modules"
+          $env:EXPECTED_HOME = $root
+          $test = @'
+          $ErrorActionPreference = 'Stop'
+          if ($PSHOME -ne $env:EXPECTED_HOME) { throw "Unexpected PSHOME $PSHOME" }
+          if ([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') { throw 'Expected x64' }
+          if (!(Test-Path "$PSHOME/Modules/PSReadLine/PSReadLine.psd1")) { throw 'Missing PSReadLine' }
+          foreach ($module in 'Microsoft.PowerShell.Management','Microsoft.PowerShell.Utility') {
+            $loaded = Import-Module $module -PassThru
+            if (!$loaded.Path.StartsWith("$PSHOME\", [StringComparison]::OrdinalIgnoreCase)) {
+              throw "External module loaded for $module"
+            }
+          }
+          if ((1..10 | Measure-Object -Sum).Sum -ne 55) { throw 'Pipeline check failed' }
+          Add-Type -TypeDefinition 'public class BuildTest { public static int Value => 42; }'
+          if ([BuildTest]::Value -ne 42) { throw 'Add-Type check failed' }
+          "PowerShell $($PSVersionTable.PSVersion) x64 passed"
+          '@
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($test))
+          & "$root/pwsh.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded
+          if ($LASTEXITCODE -ne 0) { throw "Packaged pwsh exited with $LASTEXITCODE" }
+
+      - name: Upload portable ZIP and SHA-256
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          compression-level: 0
+
   windows_test_unelevated_ci:
     name: Windows Unelevated CI
-    needs:
-      - ci_build
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: [ci_build, changes]
+    if: needs.changes.outputs.tests == 'true'
     runs-on: windows-latest
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1000
-      - name: Windows Unelevated CI
-        uses: "./.github/actions/test/windows"
+      - uses: ./.github/actions/test/windows
         with:
           purpose: UnelevatedPesterTests
           tagSet: CI
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   windows_test_elevated_ci:
     name: Windows Elevated CI
-    needs:
-      - ci_build
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: [ci_build, changes]
+    if: needs.changes.outputs.tests == 'true'
     runs-on: windows-latest
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1000
-      - name: Windows Elevated CI
-        uses: "./.github/actions/test/windows"
+      - uses: ./.github/actions/test/windows
         with:
           purpose: ElevatedPesterTests
           tagSet: CI
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   windows_test_unelevated_others:
     name: Windows Unelevated Others
-    needs:
-      - ci_build
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: [ci_build, changes]
+    if: needs.changes.outputs.tests == 'true'
     runs-on: windows-latest
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1000
-      - name: Windows Unelevated Others
-        uses: "./.github/actions/test/windows"
+      - uses: ./.github/actions/test/windows
         with:
           purpose: UnelevatedPesterTests
           tagSet: Others
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   windows_test_elevated_others:
     name: Windows Elevated Others
-    needs:
-      - ci_build
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: [ci_build, changes]
+    if: needs.changes.outputs.tests == 'true'
     runs-on: windows-latest
     steps:
-      - name: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1000
-      - name: Windows Elevated Others
-        uses: "./.github/actions/test/windows"
+      - uses: ./.github/actions/test/windows
         with:
           purpose: ElevatedPesterTests
           tagSet: Others
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   xunit_tests:
     name: xUnit Tests
-    needs:
-      - changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    needs: changes
+    if: needs.changes.outputs.tests == 'true'
     uses: ./.github/workflows/xunit-tests.yml
     with:
       runner_os: windows-latest
       test_results_artifact_name: testResults-xunit
+
   analyze:
     name: CodeQL Analysis
     needs: changes
-    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.buildModuleChanged == 'true' }}
+    if: needs.changes.outputs.tests == 'true'
     uses: ./.github/workflows/analyze-reusable.yml
     permissions:
       actions: read
@@ -174,15 +258,18 @@ jobs:
       security-events: write
     with:
       runner_os: windows-latest
+
   windows_packaging:
     name: Windows Packaging
-    needs:
-      - changes
-    if: ${{ needs.changes.outputs.packagingChanged == 'true' }}
+    needs: changes
+    if: needs.changes.outputs.packagingChanged == 'true'
     uses: ./.github/workflows/windows-packaging-reusable.yml
+
   ready_to_merge:
     name: windows ready to merge
     needs:
+      - changes
+      - ci_build
       - xunit_tests
       - windows_test_elevated_ci
       - windows_test_elevated_others
@@ -190,7 +277,7 @@ jobs:
       - windows_test_unelevated_others
       - analyze
       - windows_packaging
-    if: always()
-    uses: PowerShell/compliance/.github/workflows/ready-to-merge.yml@e051ddbdb7865c0a505ce3bf3b2b7abdb50f79d3 # v1.0.0
+    if: always() && (github.event_name != 'workflow_dispatch' || inputs.full_ci)
+    uses: PowerShell/compliance/.github/workflows/ready-to-merge.yml@e051ddbdb7865c0a505ce3bf3b2b7abdb50f79d3
     with:
       needs_context: ${{ toJson(needs) }}
